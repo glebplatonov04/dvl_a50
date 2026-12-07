@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <string>
 #include <chrono>
@@ -83,6 +84,12 @@ public:
         // dvl/dead_reckoning is still published; only the second odometry publish is skipped.
         this->declare_parameter<bool>("publish_odometry_on_dead_reckoning", true);
 
+        // speed_of_sound can be changed at runtime (`ros2 param set <node> speed_of_sound 1421`): the new value
+        // is sent to the DVL at once (set_config); before on_configure it is only stored and sent there.
+        // Used by the water sound-speed node (typed / Keller water temperature).
+        param_cb_handle_ = this->add_on_set_parameters_callback(
+            std::bind(&DvlA50Node::on_set_parameters, this, std::placeholders::_1));
+
         // Some information won't change, so we can fill it in here. 
         velocity_report.velocity_mode = marine_acoustic_msgs::msg::Dvl::DVL_MODE_BOTTOM;
         velocity_report.dvl_type = marine_acoustic_msgs::msg::Dvl::DVL_TYPE_PISTON;
@@ -148,7 +155,9 @@ public:
             publish_odometry_on_dead_reckoning_ ? "true" : "false");
 
         // Set some values from parameters that won't change
+        sound_speed_.store(speed_of_sound);
         velocity_report.sound_speed = speed_of_sound;
+        connected_.store(true);
         velocity_report.header.frame_id = frame_;
         dead_reckoning_report.header.frame_id = frame_;
         odometry.header.frame_id = frame_;
@@ -248,6 +257,7 @@ public:
 
     CallbackReturn on_cleanup(const rclcpp_lifecycle::State& state)
     {
+        connected_.store(false);
         dvl.disconnect();
         timer.reset();
 
@@ -351,6 +361,7 @@ public:
                     "DVL velocity report: transducers missing or not a 4-element array");
             }
 
+            velocity_report.sound_speed = sound_speed_.load();  // may change at runtime (parameter callback)
             velocity_pub->publish(velocity_report);
 
             // Update the twist of the odometry
@@ -502,6 +513,39 @@ public:
 
 
 private:
+    /** Runtime parameter changes: only speed_of_sound is applied live (range 1300–1700 m/s). */
+    rcl_interfaces::msg::SetParametersResult on_set_parameters(const std::vector<rclcpp::Parameter> & params)
+    {
+        rcl_interfaces::msg::SetParametersResult result;
+        result.successful = true;
+        for (const auto & p : params) {
+            if (p.get_name() != "speed_of_sound") {
+                continue;
+            }
+            if (p.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+                result.successful = false;
+                result.reason = "speed_of_sound must be an integer (m/s)";
+                return result;
+            }
+            const int64_t v = p.as_int();
+            if (v < 1300 || v > 1700) {
+                result.successful = false;
+                result.reason = "speed_of_sound must be within 1300..1700 m/s";
+                return result;
+            }
+            sound_speed_.store(static_cast<int>(v));
+            if (connected_.load()) {
+                // The reply ("response_to": "set_config") is logged by publish(); get_config verifies it.
+                dvl.set_speed_of_sound(static_cast<int>(v));
+                RCLCPP_INFO(get_logger(), "speed_of_sound -> %ld m/s sent to the DVL", static_cast<long>(v));
+            } else {
+                RCLCPP_INFO(get_logger(), "speed_of_sound -> %ld m/s stored (sent at configure)",
+                            static_cast<long>(v));
+            }
+        }
+        return result;
+    }
+
     /** Last resort: parameterized diagonal variances (m/s)². */
     void apply_velocity_covariance_fallback(const char * reason)
     {
@@ -686,6 +730,10 @@ private:
 
     rclcpp::CallbackGroup::SharedPtr cb_group_dvl_io_;
     rclcpp::CallbackGroup::SharedPtr cb_group_services_;
+
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
+    std::atomic<int> sound_speed_{1500};
+    std::atomic<bool> connected_{false};
 
     rclcpp::TimerBase::SharedPtr timer;
     rclcpp_lifecycle::LifecyclePublisher<marine_acoustic_msgs::msg::Dvl>::SharedPtr velocity_pub;
