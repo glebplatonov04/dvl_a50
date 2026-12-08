@@ -201,7 +201,11 @@ void DvlA50::send_command(std::string cmd)
 {
     std::cout << "send command '" << cmd << "'" << std::endl;
 
-    json json_data = {"command", cmd};
+    // Must be a JSON OBJECT {"command": cmd}. The old `json json_data = {"command", cmd};` built the ARRAY
+    // ["command", cmd]; the DVL never answered it, so get_config / calibrate_gyro / reset_dead_reckoning /
+    // trigger_ping always timed out (8 s).
+    Message json_data;
+    json_data["command"] = cmd;
     send(json_data);
 }
 
